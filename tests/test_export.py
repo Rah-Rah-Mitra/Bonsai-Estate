@@ -164,6 +164,37 @@ class TestGeometryHelpers(unittest.TestCase):
         same, src = split_grid(cube(c=(5.0, 5.0, 0.0)), 100.0)
         self.assertEqual(len(same), 12)
 
+    def test_shared_mesh_across_a_rounding_boundary(self):
+        """Two copies of one element whose placement-frame soups differ only by transform noise around a half step
+        of the 0.1 mm instancing key (the released Yellow flame crown has vertices at x = 1.02465 that came back as
+        1.024649999999994 or 1.0246500000000083 depending on the tree's position) share one glTF mesh, because
+        what would be written is byte-identical. Different geometry still gets a mesh of its own, and so do the same bytes
+        under another mesh name when the instancing keys differ (the fallback never renames a mesh; a key hit, which
+        ignores the name, still shares as it always did)."""
+        from estate.export.engine import _Batch, _Materials, geometry_key
+        lo, hi = cube(s=1.024649999999994), cube(s=1.0246500000000083)
+        self.assertNotEqual(geometry_key(lo, np.ones((12, 4))), geometry_key(hi, np.ones((12, 4))))
+        self.assertTrue(np.array_equal(lo.astype(np.float32), hi.astype(np.float32)))
+        W, mats, shared = glb.GlbWriter(), _Materials(), {}
+        root = W.node("root")
+        colours = np.tile([0.2, 0.5, 0.2, 1.0], (12, 1))
+
+        def emit(tris, name, mesh_name="Tree"):
+            b = _Batch()
+            b.add_tris(tris, colours, np.zeros(12, int))
+            node, kept = b.emit(W, name, mats, parent=root, matrix=np.eye(4), shared=shared, mesh_name=mesh_name)
+            self.assertEqual(sum(len(t) for t, _ in kept), 12)
+            return W.nodes[node]["mesh"]
+
+        a, b, c = emit(lo, "TREE_a"), emit(hi, "TREE_b"), emit(lo, "TREE_c")
+        self.assertEqual({a, b, c}, {a})
+        self.assertEqual(len(W.meshes), 1)
+        self.assertNotEqual(emit(cube(s=1.1), "TREE_d"), a)              # other geometry: its own mesh
+        lo2, hi2 = cube(s=0.7762499999999974), cube(s=0.7762500000000045)
+        d = emit(lo2, "TREE_e")
+        self.assertNotEqual(emit(hi2, "TREE_f", mesh_name="Shrub"), d)   # same bytes, other name: not renamed
+        self.assertEqual(len(W.meshes), 4)
+
     def test_storey_tag(self):
         """Interior chunk file tags: storey numbers zero-padded so the files sort bottom up, other names made safe."""
         from estate.export.engine import storey_tag
@@ -587,8 +618,10 @@ class TestSiteTiles(unittest.TestCase):
         import ifcopenshell
         cls.r = export_building(MODEL_SITE, OUT, "SITE", local_matrix="building")
         cls.info = json.loads(Path(cls.r["files"]["engine"]).read_text(encoding="utf-8"))
+        import ifcopenshell.util.element as uel
         f = ifcopenshell.open(str(MODEL_SITE))
         cls.trees = [e for e in f.by_type("IfcGeographicElement") if e.PredefinedType != "TERRAIN"]
+        cls.tree_types = {uel.get_type(e).Name for e in cls.trees}     # read while the file is open
 
     def test_tiles(self):
         from estate.export.engine import TILE
@@ -610,6 +643,28 @@ class TestSiteTiles(unittest.TestCase):
                     self.assertLessEqual(b[1][0], (i + 1) * TILE + 1e-3)
                     self.assertGreaterEqual(b[0][1], j * TILE - 1e-3)
                     self.assertLessEqual(b[1][1], (j + 1) * TILE + 1e-3)
+
+    def test_one_mesh_per_tree_type(self):
+        """Every TREE_ node of a species draws the same glTF mesh (v1.3 wrote Yellow flame's as five
+        byte-identical copies), and no two meshes of the file are byte-identical."""
+        g, binary = glb.read_glb(self.r["files"]["lod0"])
+        by_type = {}
+        for nd in g["nodes"]:
+            if nd["name"].startswith("TREE_"):
+                by_type.setdefault(nd["extras"]["type"], set()).add(nd["mesh"])
+        self.assertEqual(set(by_type), self.tree_types)
+        for t, meshes in sorted(by_type.items()):
+            self.assertEqual(len(meshes), 1, t)
+
+        def content(m):
+            out = []
+            for p in g["meshes"][m]["primitives"]:
+                acc = [p["indices"]] + [p["attributes"][k] for k in sorted(p["attributes"])]
+                out.append((p.get("material"), tuple(glb.accessor(g, binary, a).tobytes() for a in acc)))
+            return g["meshes"][m]["name"], tuple(out)
+
+        contents = [content(m) for m in range(len(g["meshes"]))]
+        self.assertEqual(len(set(contents)), len(contents))
 
     def test_lod1_reduced(self):
         s0, s1 = glb.summary(self.r["files"]["lod0"]), glb.summary(self.r["files"]["lod1"])

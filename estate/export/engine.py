@@ -236,6 +236,25 @@ def geometry_key(tris, colours) -> str:
     return h.hexdigest()
 
 
+def mesh_content_key(name, primitives) -> str:
+    """Hash of a glTF mesh exactly as GlbWriter.mesh would write it: its name and, per non-empty primitive, the
+    material index and the float32 positions / normals / UVs and uint32 indices. Equal keys mean byte-identical
+    meshes, so sharing on it changes no drawn vertex, only how many copies the file stores."""
+    h = hashlib.sha1(repr(name).encode())
+    for p, mat in primitives:
+        if p is None or len(p["indices"]) == 0:
+            continue
+        h.update(repr(None if mat is None else int(mat)).encode())
+        for k, dt in (("positions", np.float32), ("normals", np.float32), ("uvs", np.float32), ("indices", np.uint32)):
+            a = p.get(k)
+            h.update(k.encode())
+            if a is not None:
+                a = np.ascontiguousarray(np.asarray(a, dt))
+                h.update(repr(a.shape).encode())
+                h.update(a.tobytes())
+    return h.hexdigest()
+
+
 def _clip_triangle(t, axis, c):
     """A triangle cut by the plane coordinate[axis] = c into triangles on either side (winding kept)."""
     d = t[:, axis] - c
@@ -327,7 +346,10 @@ class _Batch:
     def emit(self, W, name, materials, parent=None, matrix=None, extras=None, shared=None, mesh_name=None):
         """Write one mesh node (one primitive per colour, box UVs in the node frame). ``matrix`` (Z up) is the
         node transform; the soup is already in the node frame. With ``shared`` (a dict kept per glb), a batch
-        whose geometry was written before reuses that glTF mesh. Returns (node, [(kept tris, element ids)])."""
+        whose geometry was written before reuses that glTF mesh: first by ``key`` (the soup at 0.1 mm), then by
+        the bytes the mesh would be written as (``mesh_content_key``), since a vertex on a half step of that grid
+        rounds either way under the ~1e-14 m noise of the world -> placement transform, which split one tree
+        species over five byte-identical meshes. Returns (node, [(kept tris, element ids)])."""
         merged = list(self._merged(materials))
         key = self.key(materials) if shared is not None else None
         if key is not None and key in shared:
@@ -338,7 +360,13 @@ class _Batch:
                 p = glb.soup(glb.to_yup(tris), glb.box_uvs(tris))
                 prims.append((p, materials.index(W, key_c)))
                 kept_idx.append(p["kept"])
-            mesh = W.mesh(mesh_name or name, prims)
+            content = ("content", mesh_content_key(mesh_name or name, prims)) if key is not None else None
+            if content is not None and content in shared:
+                mesh = shared[content][0]          # the same bytes under the same name: reuse, keep our kept_idx
+            else:
+                mesh = W.mesh(mesh_name or name, prims)
+                if content is not None:
+                    shared[content] = (mesh, kept_idx)
             if key is not None:
                 shared[key] = (mesh, kept_idx)
         kept = [(tris[k], eids[k]) for (_, tris, eids), k in zip(merged, kept_idx)]
