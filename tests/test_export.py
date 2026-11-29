@@ -168,8 +168,9 @@ class TestGeometryHelpers(unittest.TestCase):
         """Two copies of one element whose placement-frame soups differ only by transform noise around a half step
         of the 0.1 mm instancing key (the released Yellow flame crown has vertices at x = 1.02465 that came back as
         1.024649999999994 or 1.0246500000000083 depending on the tree's position) share one glTF mesh, because
-        what would be written is byte-identical. Different geometry, or the same bytes under another mesh name,
-        still gets a mesh of its own."""
+        what would be written is byte-identical. Different geometry still gets a mesh of its own, and so do the same bytes
+        under another mesh name when the instancing keys differ (the fallback never renames a mesh; a key hit, which
+        ignores the name, still shares as it always did)."""
         from estate.export.engine import _Batch, _Materials, geometry_key
         lo, hi = cube(s=1.024649999999994), cube(s=1.0246500000000083)
         self.assertNotEqual(geometry_key(lo, np.ones((12, 4))), geometry_key(hi, np.ones((12, 4))))
